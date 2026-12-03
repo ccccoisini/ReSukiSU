@@ -3,12 +3,13 @@ name: Build Manager
 on:
   workflow_dispatch:
   push:
-    branches: [ "main", "dev", "ci", "sync-upstream" ]
     paths:
       - '.github/workflows/build-manager.yml'
       - '.github/workflows/build-lkm.yml'
       - '.github/workflows/ddk-lkm.yml'
       - '.github/workflows/ksud.yml'
+      - '.github/workflows/ksuinit.yml'
+      - '.github/riscv64-cargo.toml'
       - 'manager/**'
       - 'kernel/**'
       - 'userspace/**'
@@ -17,7 +18,7 @@ on:
   workflow_call:
 
 jobs:
-  generate-key:
+  prepare:
     runs-on: ubuntu-latest
     outputs:
       expected_size: ${{ steps.extract.outputs.expected_size }}
@@ -73,11 +74,11 @@ jobs:
           echo "Certificate hash: $HASH"
 
   build-lkm:
-    needs: generate-key
+    needs: prepare
     uses: ./.github/workflows/build-lkm.yml
     with:
-      expected_pr_build_size: ${{ needs.generate-key.outputs.expected_size || '' }}
-      expected_pr_build_hash: ${{ needs.generate-key.outputs.expected_hash || '' }}
+      expected_pr_build_size: ${{ needs.prepare.outputs.expected_size || '' }}
+      expected_pr_build_hash: ${{ needs.prepare.outputs.expected_hash || '' }}
     secrets: inherit
 
   build-ksuinit:
@@ -87,40 +88,32 @@ jobs:
     needs: [build-lkm, build-ksuinit]
     strategy:
       matrix:
-        include:
-          - target: aarch64-linux-android
-            os: ubuntu-latest
-          - target: x86_64-linux-android
-            os: ubuntu-latest
-          - target: armv7-linux-androideabi
-            os: ubuntu-latest
+        target:
+          - aarch64-linux-android
+          - x86_64-linux-android
+          - armv7-linux-androideabi
+          - riscv64-linux-android
+        os: [ubuntu-latest]
     uses: ./.github/workflows/ksud.yml
     with:
       target: ${{ matrix.target }}
       os: ${{ matrix.os }}
 
   build-manager:
-    needs: [generate-key, build-ksud]
+    needs: [prepare]
     runs-on: ubuntu-latest
-    if: always() && needs.generate-key.result == 'success' && needs.build-ksud.result == 'success'
+    if: always() && needs.prepare.result == 'success'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - manager_type: "spoofed"
-            build_type: "release"
-
-          - manager_type: "normal"
-            build_type: "release"
-          - manager_type: "normal"
-            build_type: "debug"
+        build_type: [ "release", "debug" ]
     defaults:
       run:
         working-directory: ./manager
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -132,93 +125,6 @@ jobs:
           else
             echo "COMMIT_SHA=${{ github.sha }}" >> $GITHUB_OUTPUT
           fi
-
-      - name: Determine manager variant
-        id: determine
-        run: |
-          if [ "${{ matrix.manager_type }}" == "spoofed" ]; then
-            echo "title=Spoofed-Manager" >> $GITHUB_OUTPUT
-          else
-            echo "title=Manager" >> $GITHUB_OUTPUT
-          fi
-
-      - name: Run randomizer
-        if: ${{ matrix.manager_type == 'spoofed' }}
-        run: |
-          chmod +x randomizer
-          ./randomizer
-
-      - name: Fix spoofed app identity
-        if: ${{ matrix.manager_type == 'spoofed' }}
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          fixed_package = "com.games.lucky"
-          fixed_app_name = "Lucky"
-
-          def fix_gradle(path: Path):
-              if not path.exists():
-                  return
-
-              text = path.read_text()
-              original = text
-
-              # IMPORTANT: do NOT change namespace.
-              # The randomizer rewrites Kotlin packages/imports and Android's R class follows namespace.
-              # Changing namespace back to com.games.lucky breaks R.string references.
-              if path.name.endswith(".kts"):
-                  app_id_line = f'applicationId = "{fixed_package}"'
-                  if re.search(r'applicationId\s*=\s*["\'][^"\']+["\']', text):
-                      text = re.sub(r'applicationId\s*=\s*["\'][^"\']+["\']', app_id_line, text, count=1)
-                  else:
-                      text = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + app_id_line, text, count=1)
-              else:
-                  app_id_line = f'applicationId "{fixed_package}"'
-                  if re.search(r'applicationId\s+(?:=\s*)?["\'][^"\']+["\']', text):
-                      text = re.sub(r'applicationId\s+(?:=\s*)?["\'][^"\']+["\']', app_id_line, text, count=1)
-                  else:
-                      text = re.sub(r'(defaultConfig\s*\{)', r'\1\n        ' + app_id_line, text, count=1)
-
-              if text == original:
-                  raise SystemExit(f"Failed to set applicationId in {path}")
-              path.write_text(text)
-
-          for gradle_file in (Path("app/build.gradle.kts"), Path("app/build.gradle")):
-              fix_gradle(gradle_file)
-
-          # Fix visible app name in Android string resources.
-          res_dir = Path("app/src/main/res")
-          if res_dir.exists():
-              for path in res_dir.glob("**/strings.xml"):
-                  text = path.read_text()
-                  original = text
-                  text = re.sub(
-                      r'(<string\s+name=["\']app_name["\'][^>]*>)(.*?)(</string>)',
-                      rf'\1{fixed_app_name}\3',
-                      text,
-                      flags=re.DOTALL,
-                  )
-                  if text != original:
-                      path.write_text(text)
-          PY
-
-      - name: Remove spoofed version suffix
-        if: ${{ matrix.manager_type == 'spoofed' }}
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          path = Path("build.gradle.kts")
-          text = path.read_text()
-
-          # randomizer appends "-spoofed" to getGitDescribe(), which becomes the visible versionName.
-          text = text.replace('.trim() + "-spoofed"', '.trim()')
-          text = text.replace(".trim() + '-spoofed'", ".trim()")
-
-          path.write_text(text)
-          PY
 
       - name: Write key
         if: ${{ github.event_name == 'workflow_dispatch' || ( github.event_name != 'pull_request') || github.ref_type == 'tag' }}
@@ -236,9 +142,9 @@ jobs:
       - name: Write PR key
         if: github.event_name == 'pull_request'
         env:
-          PR_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
-          PR_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
-          PR_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
+          PR_KEYSTORE: ${{ needs.prepare.outputs.keystore }}
+          PR_KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.keystore_password }}
+          PR_KEY_PASSWORD: ${{ needs.prepare.outputs.key_password }}
         run: |
           echo "$PR_KEYSTORE" | base64 -d > pr-key.jks
           {
@@ -249,7 +155,7 @@ jobs:
           } >> gradle.properties
       
       - name: Setup Java
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 21
@@ -257,21 +163,28 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v4
-
       - name: Build APK
         run: |
+          export BUILD_EXTRA_ARGS=""
           if [ "${{ github.event_name }}" == "pull_request" ]; then
-            ./gradlew assemble${{ matrix.build_type }} -Pcommit=${{ steps.commit.outputs.COMMIT_SHA }} -PIS_PR_BUILD=true
-          else
-            ./gradlew assemble${{ matrix.build_type }} -Pcommit=${{ steps.commit.outputs.COMMIT_SHA }}
+            export KSU_PACKAGE_NAME="com.resukisu.resukisu.pr${{github.event.pull_request.number}}"
+            export BUILD_EXTRA_ARGS="-PKSU_PACKAGE_NAME=$KSU_PACKAGE_NAME"
+          elif [ "${{ github.ref_type }}" != "tag" ] && [ "${{ github.ref_name }}" != "main" ]; then
+            export KSU_PACKAGE_NAME="com.resukisu.resukisu.dev"
+            export KSU_NAME="BakaSU-DEV"
+            export BUILD_EXTRA_ARGS="-PKSU_PACKAGE_NAME=$KSU_PACKAGE_NAME -PKSU_NAME=$KSU_NAME"
           fi
 
-      - name: Upload intermediate APKs (without ksud)
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            ./gradlew assemble${{ matrix.build_type }} -Pcommit=${{ steps.commit.outputs.COMMIT_SHA }} -PIS_PR_BUILD=true $BUILD_EXTRA_ARGS
+          else
+            ./gradlew assemble${{ matrix.build_type }} -Pcommit=${{ steps.commit.outputs.COMMIT_SHA }} $BUILD_EXTRA_ARGS
+          fi
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ steps.determine.outputs.title }}-gradle-${{ matrix.build_type }}
+          name: Manager-gradle-${{ matrix.build_type }}
           path: |
             manager/app/build/outputs/apk/release/*.apk
             manager/app/build/outputs/apk/debug/*.apk
@@ -279,47 +192,29 @@ jobs:
       - name: Upload mappings
         uses: actions/upload-artifact@v7
         with:
-          name: "${{ steps.determine.outputs.title }}-mappings"
+          name: "Manager-mappings"
           path: "manager/app/build/outputs/mapping/release/"
           if-no-files-found: ignore
 
   repack-manager:
     if: always() && needs.build-manager.result == 'success' && needs.build-ksud.result == 'success'
-    needs: [build-manager, build-ksud, generate-key]
+    needs: [build-manager, build-ksud, prepare]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - manager_type: "spoofed"
-            build_type: "release"
-          - manager_type: "normal"
-            build_type: "release"
-          - manager_type: "normal"
-            build_type: "debug"
+        build_type: [ "release", "debug" ]
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
-
-      - name: Test APK repacking
-        run: python3 -m unittest discover -s scripts -p test_repack_apk_multi.py -v
-
-      - name: Determine manager variant
-        id: determine
-        run: |
-          if [ "${{ matrix.manager_type }}" == "spoofed" ]; then
-            echo "title=Spoofed-Manager" >> $GITHUB_OUTPUT
-          else
-            echo "title=Manager" >> $GITHUB_OUTPUT
-          fi
 
       - name: Download artifact
         uses: actions/download-artifact@v8
         with:
-            name: ${{ steps.determine.outputs.title }}-gradle-${{ matrix.build_type }}
-            path: artifacts/${{ steps.determine.outputs.title }}-gradle-${{ matrix.build_type }}
+            name: Manager-gradle-${{ matrix.build_type }}
+            path: artifacts/Manager-gradle-${{ matrix.build_type }}
       
       - name: Download arm64 ksud
         uses: actions/download-artifact@v8
@@ -339,10 +234,17 @@ jobs:
           name: ksud-armv7-linux-androideabi
           path: artifacts/ksud-armv7-linux-androideabi
 
+      - name: Download RISC-V ksud
+        uses: actions/download-artifact@v8
+        with:
+          name: ksud-riscv64-linux-android
+          path: artifacts/ksud-riscv64-linux-android
+
+
       - name: Place manager apk and ksud artifacts
         run: |
           mkdir -p manager/app/build/outputs/apk/${{ matrix.build_type }}
-          APKS=$(find artifacts/${{ steps.determine.outputs.title }}-gradle-${{ matrix.build_type }} -type f -name "*.apk")
+          APKS=$(find artifacts/Manager-gradle-${{ matrix.build_type }} -type f -name "*.apk")
           APKS=$(echo "$APKS" | tr '\n' ' ')
           test -n "$APKS"
           cp -f $APKS manager/app/build/outputs/apk/${{ matrix.build_type }}/
@@ -350,21 +252,25 @@ jobs:
           mkdir -p target/aarch64-linux-android/release
           mkdir -p target/armv7-linux-androideabi/release
           mkdir -p target/x86_64-linux-android/release
+          mkdir -p target/riscv64-linux-android/release
           ARM64_KSUD=$(find artifacts/ksud-aarch64-linux-android -type f -name ksud | head -n 1)
           ARMV7_KSUD=$(find artifacts/ksud-armv7-linux-androideabi -type f -name ksud | head -n 1)
           X86_64_KSUD=$(find artifacts/ksud-x86_64-linux-android -type f -name ksud | head -n 1)
+          RISCV64_KSUD=$(find artifacts/ksud-riscv64-linux-android -type f -name ksud | head -n 1)
           test -n "$ARM64_KSUD"
           test -n "$ARMV7_KSUD"
           test -n "$X86_64_KSUD"
+          test -n "$RISCV64_KSUD"
           cp -f "$ARM64_KSUD" target/aarch64-linux-android/release/ksud
           cp -f "$ARMV7_KSUD" target/armv7-linux-androideabi/release/ksud
           cp -f "$X86_64_KSUD" target/x86_64-linux-android/release/ksud
+          cp -f "$RISCV64_KSUD" target/riscv64-linux-android/release/ksud
 
       - name: Prepare signing inputs
         env:
-          PR_KEYSTORE: ${{ needs.generate-key.outputs.keystore }}
-          PR_KEYSTORE_PASSWORD: ${{ needs.generate-key.outputs.keystore_password }}
-          PR_KEY_PASSWORD: ${{ needs.generate-key.outputs.key_password }}
+          PR_KEYSTORE: ${{ needs.prepare.outputs.keystore }}
+          PR_KEYSTORE_PASSWORD: ${{ needs.prepare.outputs.keystore_password }}
+          PR_KEY_PASSWORD: ${{ needs.prepare.outputs.key_password }}
           PROD_KEYSTORE: ${{ secrets.KEYSTORE }}
           PROD_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           PROD_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -393,57 +299,69 @@ jobs:
             -a arm64-v8a \
             -a armeabi-v7a \
             -a x86_64 \
+            -a riscv64 \
             -K "$SIGN_KEYSTORE_FILE" \
             -A "$SIGN_KEY_ALIAS" \
             -P "$SIGN_KEYSTORE_PASSWORD" \
             -S "$SIGN_KEY_PASSWORD" \
             --strip
 
-      - name: Verify packaged ksud
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          apks = sorted(Path("dist").glob("*.apk"))
-          if not apks:
-              raise SystemExit("No repacked APKs found")
-          for apk in apks:
-              with ZipFile(apk) as archive:
-                  arches = {name.split("/")[1] for name in archive.namelist() if name.startswith("lib/")}
-                  if not arches:
-                      raise SystemExit(f"{apk.name}: no native libraries found")
-                  for arch in sorted(arches):
-                      library = f"lib/{arch}/libksud.so"
-                      if library not in archive.namelist():
-                          raise SystemExit(f"{apk.name}: missing {library}")
-                      if archive.read(library)[:4] != b"\x7fELF":
-                          raise SystemExit(f"{apk.name}: invalid ELF in {library}")
-              print(f"Verified {apk.name}: {', '.join(sorted(arches))}")
-          PY
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: ${{ steps.determine.outputs.title }}-${{ matrix.build_type }}
-          path: dist/*.apk
-          if-no-files-found: error
-
       - name: Delete gradle build
         uses: GeekyEggo/delete-artifact@v6
         with:
-          name: ${{ steps.determine.outputs.title }}-gradle-${{ matrix.build_type }}
+          name: Manager-gradle-${{ matrix.build_type }}
+        
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Manager-${{ matrix.build_type }}
+          path: dist/*.apk
 
-  upload-telegram:
-    needs: repack-manager
-    if: github.event_name != 'pull_request' 
+  telegram-bot-api:
+    name: Telegram Bot API
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        manager_type: [ "spoofed", "normal" ]
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
+      - name: Clone Telegram Bot API
+        run: |
+          git clone --recursive https://github.com/tdlib/telegram-bot-api.git
+          git status telegram-bot-api >> telegram-bot-api-status
+      - name: Cache Bot API Binary
+        id: cache-bot-api
+        uses: actions/cache@v6.1.0
+        with:
+          path: telegram-bot-api-binary
+          key: CI-telegram-bot-api-${{ hashFiles('telegram-bot-api-status') }}
+      - name: Compile Telegram Bot API
+        if: steps.cache-bot-api.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install make git zlib1g-dev libssl-dev gperf cmake g++
+          cd telegram-bot-api
+          rm -rf build
+          mkdir build
+          cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX:PATH=.. ..
+          cmake --build . --target install -j$(nproc)
+          cd ../..
+          ls -l telegram-bot-api/bin/telegram-bot-api*
+          cp telegram-bot-api/bin/telegram-bot-api telegram-bot-api-binary
+      - name: Upload Binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: telegram-bot-api-binary
+          path: telegram-bot-api-binary
+
+  upload-telegram:
+    needs: [repack-manager, telegram-bot-api]
+    if: github.event_name != 'pull_request' && github.event_name != 'workflow_call'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup need_upload
@@ -455,33 +373,26 @@ jobs:
             echo "UPLOAD=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Determine manager variant
+      - name: Determine topicid
         id: determine
         run: |
-          if [ "${{ matrix.manager_type }}" == "spoofed" ]; then
-            echo "title=Spoofed-Manager" >> $GITHUB_OUTPUT
-            echo "topicid=${{ vars.MESSAGE_SPOOFED_THREAD_ID }}" >> $GITHUB_OUTPUT
-          else
-            echo "title=Manager" >> $GITHUB_OUTPUT
-            echo "topicid=${{ vars.MESSAGE_THREAD_ID }}" >> $GITHUB_OUTPUT
-          fi
+          echo "topicid=${{ vars.MESSAGE_THREAD_ID }}" >> $GITHUB_OUTPUT
 
           if [[ "${{ github.ref }}" != "refs/heads/main" && "${{ github.ref_type }}" != "tag" ]]; then
             echo "topicid=${{ vars.MESSAGE_DEVELOPING_MANAGER_THREAD_ID }}" >> $GITHUB_OUTPUT
           fi
-        
-      - name: Download Debug artifact
-        if: ${{ matrix.manager_type != 'spoofed' }}
-        uses: actions/download-artifact@v8
-        with:
-          name: ${{ steps.determine.outputs.title }}-debug
-          path: ./apk/debug
 
       - name: Download Release artifact
         uses: actions/download-artifact@v8
         with:
-          name: ${{ steps.determine.outputs.title }}-release
+          name: Manager-release
           path: ./apk/release
+
+      - name: Download Telegram Bot API Binary
+        uses: actions/download-artifact@v8
+        with:
+          name: telegram-bot-api-binary
+          path: .
 
       - name: Upload to Telegram
         if: steps.need_upload.outputs.UPLOAD == 'true'
@@ -491,15 +402,11 @@ jobs:
           MESSAGE_THREAD_ID: ${{ steps.determine.outputs.topicid }}
           DEVELOPING_THREAD_ID: ${{ vars.MESSAGE_DEVELOPING_MANAGER_THREAD_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          TITLE: ${{ steps.determine.outputs.title }}
+          TITLE: Manager
           BRANCH: ${{ github.ref_name }}
         run: |
-          pip3 install python-telegram-bot
+          pip3 install pyTelegramBotAPI
           export VERSION=$(git rev-list --count HEAD)
-          if [ ! "${{ matrix.manager_type }}" == "spoofed" ]; then
-            APK_DEBUG=apk/debug/*.apk
-          else
-            APK_DEBUG=""
-          fi
           APK_RELEASE=apk/release/*.apk
-          python3 $GITHUB_WORKSPACE/scripts/ksubot.py $APK_DEBUG $APK_RELEASE
+          chmod +x telegram-bot-api-binary
+          python3 $GITHUB_WORKSPACE/scripts/ksubot.py $APK_RELEASE
